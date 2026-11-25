@@ -6,6 +6,7 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { resolvePaperclipInstanceRoot } from "../home-paths.js";
+import { readProcessStartedAt } from "./hot-restart.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -548,15 +549,31 @@ export async function touchLocalServiceRegistryRecord(
 export async function terminateLocalService(
   record: Pick<LocalServiceRegistryRecord, "pid" | "processGroupId"> &
     Partial<Pick<LocalServiceRegistryRecord, "port">>,
-  opts?: { signal?: NodeJS.Signals; forceAfterMs?: number; verifyAfterMs?: number },
+  opts?: {
+    signal?: NodeJS.Signals;
+    forceAfterMs?: number;
+    verifyAfterMs?: number;
+    killTree?: boolean;
+    expectedStartedAt?: string;
+  },
 ) {
   const signal = opts?.signal ?? "SIGTERM";
   const targetProcessGroup = process.platform !== "win32" && record.processGroupId && record.processGroupId > 0;
+  const targetWindowsTree = process.platform === "win32" && opts?.killTree === true;
+  const windowsTreeDeadline = targetWindowsTree
+    ? Date.now() + (opts?.verifyAfterMs ?? 5_000)
+    : null;
+
+  const windowsTreePids = targetWindowsTree
+    ? await readWindowsProcessTreePids(record.pid)
+    : [];
 
   const targetIsGone = async () => {
-    const targetAlive = targetProcessGroup
-      ? isProcessGroupAlive(record.processGroupId)
-      : isPidAlive(record.pid);
+    const targetAlive = targetWindowsTree
+      ? windowsTreePids.some(isPidAlive)
+      : targetProcessGroup
+        ? isProcessGroupAlive(record.processGroupId)
+        : isPidAlive(record.pid);
     if (targetAlive) return false;
     if (!record.port) return true;
     const portOwnerPid = await readLocalServicePortOwner(record.port);
@@ -573,6 +590,31 @@ export async function terminateLocalService(
     } while (Date.now() < deadline);
     return await targetIsGone();
   };
+
+  if (targetWindowsTree) {
+    if (opts?.expectedStartedAt) {
+      const observedStartedAt = await readProcessStartedAt(record.pid).catch(() => null);
+      if (!observedStartedAt) {
+        if (await targetIsGone()) return;
+        throw new Error(`Could not verify Windows process identity ${record.pid}`);
+      }
+      if (new Date(observedStartedAt).getTime() !== new Date(opts.expectedStartedAt).getTime()) {
+        throw new Error(`Windows process identity changed before termination ${record.pid}`);
+      }
+    }
+    const deadline = windowsTreeDeadline!;
+    try {
+      await execFileAsync(
+        "taskkill.exe",
+        ["/PID", String(record.pid), "/T", "/F"],
+        { timeout: Math.max(1, deadline - Date.now()), windowsHide: true },
+      );
+    } catch {
+      // Verification below distinguishes a cleanup race from a failed tree stop.
+    }
+    if (await waitUntilGone(Math.max(0, deadline - Date.now()))) return;
+    throw new Error(`Failed to terminate Windows process tree ${record.pid}`);
+  }
 
   try {
     if (targetProcessGroup) {
@@ -602,6 +644,39 @@ export async function terminateLocalService(
     : `process ${record.pid}`;
   const listener = record.port ? ` and listener on port ${record.port}` : "";
   throw new Error(`Failed to terminate local service ${target}${listener}`);
+}
+
+async function readWindowsProcessTreePids(rootPid: number) {
+  const script = [
+    `$rootPid = ${rootPid}`,
+    "$children = @{}",
+    "Get-CimInstance Win32_Process | ForEach-Object {",
+    "  $parent = [int]$_.ParentProcessId",
+    "  if (-not $children.ContainsKey($parent)) { $children[$parent] = @() }",
+    "  $children[$parent] += [int]$_.ProcessId",
+    "}",
+    "$pending = [System.Collections.Generic.Stack[int]]::new()",
+    "$seen = [System.Collections.Generic.HashSet[int]]::new()",
+    "$pending.Push($rootPid)",
+    "while ($pending.Count -gt 0) {",
+    "  $currentPid = $pending.Pop()",
+    "  if (-not $seen.Add($currentPid)) { continue }",
+    "  Write-Output $currentPid",
+    "  if ($children.ContainsKey($currentPid)) { foreach ($childPid in $children[$currentPid]) { $pending.Push($childPid) } }",
+    "}",
+  ].join("\n");
+  const { stdout } = await execFileAsync("powershell.exe", [
+    "-NoLogo",
+    "-NoProfile",
+    "-NonInteractive",
+    "-Command",
+    script,
+  ], { timeout: 2_000, windowsHide: true });
+  const pids = stdout
+    .split(/\r?\n/)
+    .map((line) => Number.parseInt(line.trim(), 10))
+    .filter((pid) => Number.isSafeInteger(pid) && pid > 0);
+  return pids.length > 0 ? pids : [rootPid];
 }
 
 export async function readLocalServicePortOwner(port: number) {

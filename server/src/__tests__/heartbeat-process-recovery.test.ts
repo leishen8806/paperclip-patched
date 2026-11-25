@@ -9482,6 +9482,75 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     expect(mockTerminateLocalService).not.toHaveBeenCalled();
   });
 
+  it("terminates a persisted custom codex_local process tree after service state loss on Windows", async () => {
+    if (process.platform !== "win32") return;
+    const parent = spawn(process.execPath, [
+      "-e",
+      "const {spawn}=require('node:child_process'); const child=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'}); console.log(child.pid); setInterval(()=>{},1000)",
+    ], { stdio: ["ignore", "pipe", "ignore"] });
+    childProcesses.add(parent);
+    cleanupPids.add(parent.pid!);
+    const childPid = await new Promise<number>((resolve, reject) => {
+      const timeout = setTimeout(() => reject(new Error("fixture child PID was not reported")), 5_000);
+      parent.stdout!.once("data", (chunk) => {
+        clearTimeout(timeout);
+        resolve(Number.parseInt(String(chunk).trim(), 10));
+      });
+    });
+    cleanupPids.add(childPid);
+    const processStartedAt = new Date((await readProcessStartedAt(parent.pid!))!);
+    const { runId, agentId, companyId } = await seedRunFixture({
+      agentStatus: "running",
+      includeIssue: false,
+      processPid: parent.pid!,
+      processGroupId: null,
+    });
+    await db.update(agents).set({
+      adapterConfig: { command: process.execPath },
+    }).where(eq(agents.id, agentId));
+    await db.update(heartbeatRuns).set({
+      processStartedAt,
+      nextEventSeq: 3,
+    }).where(eq(heartbeatRuns.id, runId));
+    await db.insert(heartbeatRunEvents).values({
+      companyId,
+      agentId,
+      runId,
+      seq: 2,
+      eventType: "native.process_identity_recorded",
+      stream: "system",
+      level: "info",
+      message: "Process identity recorded; prior stop evidence no longer applies.",
+      payload: {
+        targetKind: "local",
+        hostname: os.hostname(),
+        processPid: parent.pid!,
+        processGroupId: null,
+        processStartedAt: processStartedAt.toISOString(),
+      },
+    });
+
+    const started = Date.now();
+    const cancelled = await heartbeatService(db).cancelRun(runId);
+    const elapsedMs = Date.now() - started;
+    const alive = (pid: number) => {
+      try { process.kill(pid, 0); return true; }
+      catch { return false; }
+    };
+
+    expect(cancelled?.status).toBe("cancelled");
+    expect(elapsedMs).toBeLessThan(5_000);
+    expect(alive(parent.pid!)).toBe(false);
+    expect(alive(childPid)).toBe(false);
+    expect(mockTerminateLocalService).toHaveBeenCalledWith(
+      expect.objectContaining({ pid: parent.pid!, processGroupId: null }),
+      expect.objectContaining({ killTree: true, verifyAfterMs: 5_000 }),
+    );
+    childProcesses.delete(parent);
+    cleanupPids.delete(parent.pid!);
+    cleanupPids.delete(childPid);
+  }, 15_000);
+
   it("does not signal an unowned persisted process during graceful shutdown", async () => {
     await seedRunFixture({
       agentStatus: "running",

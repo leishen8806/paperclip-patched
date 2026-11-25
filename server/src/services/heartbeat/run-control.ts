@@ -61,6 +61,7 @@ import { budgetCancellationScopePredicate, pendingBudgetRunCancellationPredicate
 import { withBudgetSpan } from "../budget-tracing.js";
 import { captureException } from "../../sentry.js";
 import { randomUUID } from "node:crypto";
+import os from "node:os";
 import {
   and,
   asc,
@@ -118,7 +119,8 @@ import {
   withCurrentBudgetEnforcement,
   type BudgetEnforcementScope,
 } from "../budgets.js";
-import { terminateLocalService } from "../local-service-supervisor.js";
+import { isPidAlive, terminateLocalService } from "../local-service-supervisor.js";
+import { readProcessStartedAt } from "../hot-restart.js";
 import { deriveCommentId } from "../../modules/run-dispatch/index.js";
 import { WakeQueueApplicationError } from "../../modules/wake-queue/index.js";
 import { isUuidLike } from "@paperclipai/shared";
@@ -207,6 +209,8 @@ export async function terminateHeartbeatRunProcess(input: {
   processGroupId: number | null | undefined;
   graceMs?: number;
   signal?: NodeJS.Signals;
+  killTree?: boolean;
+  expectedStartedAt?: string;
 }) {
   const pid = input.pid ?? null;
   const processGroupId = input.processGroupId ?? null;
@@ -225,7 +229,19 @@ export async function terminateHeartbeatRunProcess(input: {
           ? processGroupId
           : null,
     },
-    { forceAfterMs: input.graceMs, signal: input.signal },
+    {
+      forceAfterMs: input.graceMs,
+      signal: input.signal,
+      ...(input.killTree
+        ? {
+            killTree: true,
+            verifyAfterMs: 5_000,
+            ...(input.expectedStartedAt
+              ? { expectedStartedAt: input.expectedStartedAt }
+              : {}),
+          }
+        : {}),
+    },
   );
 }
 
@@ -1003,6 +1019,75 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     return Math.max(100, Math.min(30_000, Math.trunc(requestedGraceMs)));
   }
 
+  async function persistedCodexLocalCancellationTarget(
+    run: typeof heartbeatRuns.$inferSelect,
+    agent: Awaited<ReturnType<typeof getAgent>>,
+  ) {
+    const adapterConfig = parseObject(agent?.adapterConfig);
+    if (
+      run.runtimeMode === "native" ||
+      agent?.adapterType !== "codex_local" ||
+      typeof adapterConfig.command !== "string" ||
+      adapterConfig.command.trim().length === 0 ||
+      !Number.isSafeInteger(run.processPid) ||
+      (run.processPid ?? 0) <= 1
+    ) {
+      return null;
+    }
+    if (!isPidAlive(run.processPid!)) return null;
+    if (!run.processStartedAt) {
+      throw conflict("Cannot safely cancel the persisted local process without its start time", {
+        code: "persisted_process_identity_unverified",
+        runId: run.id,
+      });
+    }
+
+    const [identityEvent] = await db
+      .select({ payload: heartbeatRunEvents.payload })
+      .from(heartbeatRunEvents)
+      .where(and(
+        eq(heartbeatRunEvents.companyId, run.companyId),
+        eq(heartbeatRunEvents.runId, run.id),
+        eq(heartbeatRunEvents.eventType, PROCESS_IDENTITY_RECORDED),
+      ))
+      .orderBy(desc(heartbeatRunEvents.seq))
+      .limit(1);
+    const identity = parseObject(identityEvent?.payload);
+    const recordedStartedAt = typeof identity.processStartedAt === "string"
+      ? new Date(identity.processStartedAt)
+      : null;
+    if (
+      identity.targetKind !== "local" ||
+      identity.hostname !== os.hostname() ||
+      identity.processPid !== run.processPid ||
+      identity.processGroupId !== run.processGroupId ||
+      !recordedStartedAt ||
+      !Number.isFinite(recordedStartedAt.getTime()) ||
+      recordedStartedAt.getTime() !== run.processStartedAt.getTime()
+    ) {
+      throw conflict("Persisted local process ownership could not be verified", {
+        code: "persisted_process_identity_unverified",
+        runId: run.id,
+      });
+    }
+
+    const observedStartedAt = await readProcessStartedAt(run.processPid!).catch(() => null);
+    if (
+      !observedStartedAt ||
+      new Date(observedStartedAt).getTime() !== run.processStartedAt.getTime()
+    ) {
+      throw conflict("Persisted local process identity no longer matches the operating system", {
+        code: "persisted_process_identity_mismatch",
+        runId: run.id,
+      });
+    }
+    return {
+      pid: run.processPid!,
+      processGroupId: run.processGroupId,
+      expectedStartedAt: run.processStartedAt.toISOString(),
+    };
+  }
+
   async function cancelRunInternal(
     runId: string,
     reason = "Cancelled by control plane",
@@ -1207,6 +1292,23 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         ? captureAdapterStopOwnership(run.id)
         : undefined;
     const control = stopOwnership?.control;
+    let persistedProcessTarget: Awaited<ReturnType<typeof persistedCodexLocalCancellationTarget>> = null;
+    try {
+      persistedProcessTarget =
+        !running && !control
+          ? await persistedCodexLocalCancellationTarget(run, agent)
+          : null;
+    } catch (error) {
+      stopOwnership?.release();
+      throw error;
+    }
+    const processTarget = running
+      ? { pid: running.child.pid, processGroupId: running.processGroupId }
+      : persistedProcessTarget;
+    const customCodexLocal =
+      agent?.adapterType === "codex_local" &&
+      typeof parseObject(agent.adapterConfig).command === "string" &&
+      String(parseObject(agent.adapterConfig).command).trim().length > 0;
     // Capture the existing adapter owner before waiting on the run lock. Then
     // atomically fence preparation and refresh the selected runtime, so Stop
     // cannot miss a native handoff that won after its first read.
@@ -1256,7 +1358,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       const processCancellationSettlement =
         run.runtimeMode !== "native" &&
         !control &&
-        running
+        processTarget
           ? {
               settled: new Promise<void>((resolve) => {
                 releaseProcessCancellation = resolve;
@@ -1309,17 +1411,19 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
               runtimeMode: run.runtimeMode,
               ...(options.cancellationRequestId ? { cancellationRequestId: options.cancellationRequestId } : {}),
             });
-            if (running) {
+            if (processTarget) {
               await terminateHeartbeatRunProcess({
-                pid: running.child.pid,
-                processGroupId: running.processGroupId,
+                pid: processTarget.pid,
+                processGroupId: processTarget.processGroupId,
                 // Codex handles Ctrl-C by cancelling its tool sessions. SIGTERM
                 // can leave commands in their separate process groups alive.
                 signal: !control && agent?.adapterType === "codex_local" ? "SIGINT" : undefined,
                 graceMs: cancellationTerminationGraceMs(
-                  running.graceSec,
+                  running?.graceSec ?? 5,
                   options.terminationGraceMs,
                 ),
+                killTree: customCodexLocal,
+                expectedStartedAt: persistedProcessTarget?.expectedStartedAt,
               });
             }
             terminationSettled = true;
@@ -1394,9 +1498,9 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
                       // A scheduler placeholder has no process to acknowledge.
                       // Preserve its normal release policy instead of treating
                       // it as an operator stop of provider work.
-                      ...(processCancellationSettlement && agent && running && (
-                        (Number.isInteger(running.child.pid) && (running.child.pid ?? 0) > 0) ||
-                        (Number.isInteger(running.processGroupId) && (running.processGroupId ?? 0) > 0)
+                      ...(processCancellationSettlement && agent && processTarget && (
+                        (Number.isInteger(processTarget.pid) && (processTarget.pid ?? 0) > 0) ||
+                        (Number.isInteger(processTarget.processGroupId) && (processTarget.processGroupId ?? 0) > 0)
                       )
                         ? mergeRunStopMetadataForAgent(agent, "cancelled", {
                             resultJson: {

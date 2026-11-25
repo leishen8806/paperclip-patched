@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import net from "node:net";
@@ -17,6 +17,7 @@ import {
   resolveLocalServiceLogPath,
   terminateLocalService,
 } from "../services/local-service-supervisor.js";
+import { readProcessStartedAt } from "../services/hot-restart.js";
 
 describe("local service supervision", () => {
   afterEach(async () => {
@@ -137,6 +138,39 @@ describe("local service supervision", () => {
       });
     }
   });
+
+  it("terminates and verifies a Windows process tree within five seconds", async () => {
+    if (process.platform !== "win32") return;
+    const parent = spawn(process.execPath, [
+      "-e",
+      "const {spawn}=require('node:child_process'); const child=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'}); console.log(child.pid); setInterval(()=>{},1000)",
+    ], { stdio: ["ignore", "pipe", "ignore"] });
+    const childPid = await new Promise<number>((resolve, reject) => {
+      const timeout = setTimeout(() => reject(new Error("fixture child PID was not reported")), 5_000);
+      parent.stdout!.once("data", (chunk) => {
+        clearTimeout(timeout);
+        resolve(Number.parseInt(String(chunk).trim(), 10));
+      });
+    });
+    const alive = (pid: number) => {
+      try { process.kill(pid, 0); return true; }
+      catch { return false; }
+    };
+
+    try {
+      const started = Date.now();
+      const expectedStartedAt = await readProcessStartedAt(parent.pid!);
+      await terminateLocalService(
+        { pid: parent.pid!, processGroupId: null },
+        { killTree: true, verifyAfterMs: 5_000, expectedStartedAt: expectedStartedAt! },
+      );
+      expect(Date.now() - started).toBeLessThan(5_000);
+      expect(alive(parent.pid!)).toBe(false);
+      expect(alive(childPid)).toBe(false);
+    } finally {
+      if (alive(parent.pid!)) execFileSync("taskkill.exe", ["/PID", String(parent.pid!), "/T", "/F"]);
+    }
+  }, 10_000);
 
   it("recognizes a pnpm command after the launcher becomes pnpm.cjs", () => {
     expect(doesLocalServiceCommandLineMatch({
